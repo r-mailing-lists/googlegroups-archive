@@ -226,6 +226,6 @@ done
 echo "Indexed $(($(wc -l < lists.tsv) - 1)) groups in lists.tsv"
 
 if [ "$LEFT" -gt 0 ]; then
-  echo "$LEFT groups were left behind, each named above" >&2
+  echo "Groups left behind: $LEFT, each named above" >&2
   exit 3
 fi

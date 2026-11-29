@@ -272,6 +272,10 @@ NOT_CHECKED="did not pass the address check; left as last committed"
 
 reset_tree; FAIL_FETCH=bravo FAIL_BUILD=charlie FAIL_ADDRESS=delta LEFT_BEHIND="$LEFT" run_update --keep-going
 eq "three kinds of failure: status" "$STATUS" 3
+case "$OUT" in
+  *"Groups left behind: 3"*) pass "the script ends by saying how many it left behind" ;;
+  *) bad "the script ends by saying how many it left behind" ;;
+esac
 eq "only the group that is well moved on" "$(rows)" "alpha=2 bravo=1 charlie=1 delta=1"
 eq "the group that is well changed" "$(changed alpha)" yes
 eq "the group that could not be built is as committed" "$(changed charlie)" no
