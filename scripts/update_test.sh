@@ -20,7 +20,7 @@ done
 
 # What the caller has set must not reach the script, nor their git settings
 # the temporary repository (a hook, a signing key).
-unset RMAIL_PARSER PYTHON ALIASES LEFT_BEHIND RUN_ROOT FAIL_FETCH FAIL_BUILD FAIL_ADDRESS IMAP_USERNAME IMAP_PASSWORD
+unset RMAIL_PARSER PYTHON ALIASES LEFT_BEHIND RUN_ROOT FAIL_FETCH FAIL_BUILD FAIL_ADDRESS FAIL_GIT IMAP_USERNAME IMAP_PASSWORD
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 # The path as git gives it: on a Mac the temporary directory is behind a link.
@@ -118,7 +118,17 @@ if [ "${1:-}" = -I ] && [ "${2:-}" = scripts/gg.py ] && [ "${3:-}" = recent ]; t
 fi
 exec python3 "$@"
 STUB
-chmod +x "$TOOLS/rmail-parser" "$TOOLS/python"
+
+# git, as the script finds it. With FAIL_GIT set it cannot put a group back.
+cat > "$TOOLS/git" <<STUB
+#!/usr/bin/env bash
+if [ -n "\${FAIL_GIT:-}" ] && [ "\${1:-}" = checkout ]; then
+  echo "stand-in git: checkout fails" >&2
+  exit 1
+fi
+exec "$(command -v git)" "\$@"
+STUB
+chmod +x "$TOOLS/rmail-parser" "$TOOLS/python" "$TOOLS/git"
 
 # --- the temporary repository -------------------------------------------------
 
@@ -137,9 +147,11 @@ for group in alpha bravo charlie delta; do
 done
 
 # run_update ARGS... -> STATUS and OUT (what the script printed, both streams).
-# A caller's RMAIL_PARSER wins over the stand-in, and RUN_ROOT names another copy of the repository to run in.
+# A caller's RMAIL_PARSER wins over the stand-in, and RUN_ROOT names another
+# copy of the repository to run in. The script finds the stand-in git first;
+# the git commands of this test are not run through it.
 run_update() {
-  OUT="$(RMAIL_PARSER="${RMAIL_PARSER:-$TOOLS/rmail-parser}" PYTHON="$TOOLS/python" \
+  OUT="$(RMAIL_PARSER="${RMAIL_PARSER:-$TOOLS/rmail-parser}" PYTHON="$TOOLS/python" PATH="$TOOLS:$PATH" \
          "${RUN_ROOT:-$ROOT}/scripts/update.sh" "$@" 2>&1)"
   STATUS=$?
 }
@@ -248,6 +260,38 @@ case "$OUT" in
   *"needs a checkout"*) pass "not a checkout: says why" ;;
   *) bad "not a checkout: says why" ;;
 esac
+
+# --- with --keep-going: a group that cannot be built or checked ---------------
+
+NOT_BUILT="could not be built; left as last committed"
+NOT_CHECKED="did not pass the address check; left as last committed"
+
+reset_tree; FAIL_FETCH=bravo FAIL_BUILD=charlie FAIL_ADDRESS=delta LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "three kinds of failure: status" "$STATUS" 3
+eq "only the group that is well moved on" "$(rows)" "alpha=2 bravo=1 charlie=1 delta=1"
+eq "the group that is well changed" "$(changed alpha)" yes
+eq "the group that could not be built is as committed" "$(changed charlie)" no
+eq "the group with an address is as committed" "$(changed delta)" no
+eq "each is named once, in order" "$(cat "$LEFT")" \
+  "$(printf '%s\t%s\n%s\t%s\n%s\t%s' bravo "$NOT_ASKED" charlie "$NOT_BUILT" delta "$NOT_CHECKED")"
+eq "the tree passes the check over every group" \
+  "$(cd "$ROOT" && python3 -I scripts/gg.py check all >/dev/null 2>&1; echo $?)" 0
+case "$OUT" in
+  *al.smith*) bad "the address is not printed" ;;
+  *) pass "the address is not printed" ;;
+esac
+
+reset_tree; FAIL_FETCH=charlie FAIL_BUILD=charlie LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "failing twice: one line, the later reason" "$(cat "$LEFT")" "charlie"$'\t'"$NOT_BUILT"
+
+# A group that cannot be put back would be committed half written.
+reset_tree; FAIL_BUILD=charlie FAIL_GIT=1 LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "git fails while putting back: the script stops" "$STATUS" 1
+case "$OUT" in
+  *"charlie: could not be put back"*) pass "git fails while putting back: says so" ;;
+  *) bad "git fails while putting back: says so" ;;
+esac
+eq "git fails while putting back: the group after it was not reached" "$(changed delta)" no
 
 if [ "$fail" -ne 0 ]; then
   echo "Some checks failed"

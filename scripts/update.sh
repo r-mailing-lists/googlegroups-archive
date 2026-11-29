@@ -12,7 +12,10 @@
 #   --no-fetch    skip fetching; only rebuild from what is already in source/
 #   --keep-going  a group that fails does not stop the others (the daily
 #                 run). One that cannot be asked for anything new is built
-#                 from the pages already stored. Each group left behind is
+#                 from the pages already stored. One that cannot be built,
+#                 or that does not pass its own address check, is put back
+#                 as it was last committed, with git: what is not committed
+#                 in its directory is deleted. Each group left behind is
 #                 named, and the script ends with status 3 when it went
 #                 through every group and left some behind. The flag is
 #                 refused (status 2) outside a git checkout, and while any
@@ -83,6 +86,8 @@ parse_group() {
 # Why a group is left behind. The run's log is public and these go into it:
 # they are fixed phrases, and nothing of a message is ever added to one.
 NOT_ASKED="could not be asked for anything new; built from the pages stored"
+NOT_BUILT="could not be built; left as last committed"
+NOT_CHECKED="did not pass the address check; left as last committed"
 
 # alone COMMAND... -> STATUS, the command's status. Its first failure ends it
 # and nothing else. It is called as a plain command, never in an "if" or
@@ -93,6 +98,24 @@ alone() {
   ( set -e; "$@" )
   STATUS=$?
   set -e
+}
+
+# build_group GROUP -> everything that is made from the group's stored pages.
+build_group() {
+  "$PYTHON" -I scripts/gg.py scrub "$1"
+  "$PYTHON" -I scripts/gg.py mbox "$1"
+  parse_group "$1"
+}
+
+# put_back GROUP -> the group's directory as it was last committed: what the
+# run changed is undone and what it added is deleted, the pages it fetched
+# among them, which the next run fetches again. A group that cannot be put
+# back would be committed half written, so the script stops.
+put_back() {
+  if ! git checkout -q HEAD -- "$1" || ! git clean -fdq -- "$1"; then
+    echo "  $1: could not be put back as it was last committed; stopping" >&2
+    exit 1
+  fi
 }
 
 # left_behind GROUP WHY -> the group is named, here and in $LEFT_BEHIND.
@@ -156,9 +179,22 @@ for group in "${NAMES[@]}"; do
       "$PYTHON" -I scripts/gg.py recent "$group"
     fi
   fi
-  "$PYTHON" -I scripts/gg.py scrub "$group"
-  "$PYTHON" -I scripts/gg.py mbox "$group"
-  parse_group "$group"
+  if [ "$KEEP_GOING" = true ]; then
+    alone build_group "$group"
+    if [ "$STATUS" -ne 0 ]; then
+      put_back "$group"
+      why=$NOT_BUILT
+    else
+      # What says where an address is goes to the log; the phrase does not.
+      alone "$PYTHON" -I scripts/gg.py check "$group"
+      if [ "$STATUS" -ne 0 ]; then
+        put_back "$group"
+        why=$NOT_CHECKED
+      fi
+    fi
+  else
+    build_group "$group"
+  fi
   # A group is named once, when it is done with.
   if [ -n "$why" ]; then
     left_behind "$group" "$why"
