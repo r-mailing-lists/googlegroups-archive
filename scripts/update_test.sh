@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# Tests for scripts/update.sh. Run with: bash scripts/update_test.sh
+#
+# The script is run for real, in a temporary git repository that is this one
+# in small: four groups of one conversation each. Two stand-ins take the
+# place of what the script reaches outside: the parser, and gg.py's "recent",
+# which would ask Google. Nothing here uses the network.
+#
+# The script under test is copied into the temporary repository and run from
+# there, because it works in the directory above itself. No git command and
+# no update.sh is ever run on this repository.
+#
+#   UPDATE_SH  the script to test (default: the update.sh beside this file)
+set -uo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+for tool in git jq python3; do
+  command -v "$tool" >/dev/null || { echo "FAIL  $tool is needed and was not found; nothing was run"; exit 1; }
+done
+
+# What the caller has set must not reach the script, nor their git settings
+# the temporary repository (a hook, a signing key).
+unset RMAIL_PARSER PYTHON ALIASES LEFT_BEHIND FAIL_FETCH FAIL_BUILD FAIL_ADDRESS IMAP_USERNAME IMAP_PASSWORD
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+# The path as git gives it: on a Mac the temporary directory is behind a link.
+TMP="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$TMP"' EXIT
+ROOT="$TMP/repo"
+TOOLS="$TMP/tools"
+mkdir -p "$ROOT/scripts" "$TOOLS"
+
+fail=0
+pass() { echo "PASS  $1"; }
+bad()  { echo "FAIL  $1"; fail=1; }
+# eq DESC GOT WANT
+eq() { if [ "$2" = "$3" ]; then pass "$1"; else bad "$1: expected '$3' got '$2'"; fi; }
+
+# --- the stand-ins ------------------------------------------------------------
+
+# conversation THREAD DAY -> a stored conversation of one message.
+conversation() {
+  cat <<JSON
+{
+ "thread": "$1",
+ "subject": "Hello",
+ "messages_listed": 1,
+ "last_activity": "2020-09-${2}T12:26:40Z",
+ "messages": [
+  {
+   "id": "M1",
+   "from": "Al",
+   "author": "0123456789abcdef",
+   "date": "2020-09-${2}T12:26:40Z",
+   "subject": "Hello",
+   "parts": [[1, "<div>Hi</div>"]]
+  }
+ ]
+}
+JSON
+}
+conversation T1 13 > "$TOOLS/T1.json"
+conversation T2 14 > "$TOOLS/T2.json"
+
+# The parser. It writes one message for each message of the group's mbox
+# files, so what it writes follows what the group holds. A group named in
+# FAIL_BUILD is left half written; one named in FAIL_ADDRESS gets a sender
+# with a whole address, which only the parser's output then holds.
+cat > "$TOOLS/rmail-parser" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = --version ]; then echo "rmail-parser 0.0.0"; exit 0; fi
+[ "${1:-}" = parse ] || { echo "stand-in parser: unknown command ${1:-}" >&2; exit 2; }
+shift
+input="" output="" list=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --input) input=$2; shift 2 ;;
+    --output) output=$2; shift 2 ;;
+    --list) list=$2; shift 2 ;;
+    --aliases) shift 2 ;;
+    *) shift ;;
+  esac
+done
+named() { case " $1 " in *" $list "*) return 0 ;; esac; return 1; }
+if named "${FAIL_BUILD:-}"; then
+  echo '{}' > "$output/partial.json"
+  echo "stand-in parser: $list cannot be parsed" >&2
+  exit 1
+fi
+n=$(cat "$input"/*.mbox | grep -c '^From ' || true)
+name="Al"
+if named "${FAIL_ADDRESS:-}"; then name="Al Smith <al.smith@example.org>"; fi
+jq -n --arg list "$list" --arg name "$name" --argjson n "$n" '
+  {month: "2020-09",
+   messages: [range(0; $n) | {message_id: "<m\(.)@\($list).groups.google.com>",
+                              from_name: (if . == 0 then $name else "Al" end),
+                              body_plain: "Hi", body_snippet: "Hi"}]}' > "$output/2020-09.json"
+jq -n --argjson n "$n" '
+  {total_messages: $n, total_threads: $n,
+   first_message: "2020-09-13T12:26:40Z", last_message: "2020-09-14T12:26:40Z"}' > "$output/meta.json"
+for f in index.json message-order.json contributors.json; do echo '[]' > "$output/$f"; done
+STUB
+
+# Python, for everything but "recent". Asked what is new, a group gets a
+# second conversation, and a group named in FAIL_FETCH cannot be asked.
+cat > "$TOOLS/python" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = -I ] && [ "${2:-}" = scripts/gg.py ] && [ "${3:-}" = recent ]; then
+  group=$4
+  case " ${FAIL_FETCH:-} " in
+    *" $group "*) echo "stand-in: $group cannot be asked" >&2; exit 1 ;;
+  esac
+  cp "$(dirname "$0")/T2.json" "$group/source/T2.json"
+  echo T2 >> "$group/threads.txt"
+  exit 0
+fi
+exec python3 "$@"
+STUB
+chmod +x "$TOOLS/rmail-parser" "$TOOLS/python"
+
+# --- the temporary repository -------------------------------------------------
+
+cp "$DIR/gg.py" "$ROOT/scripts/gg.py"
+cp "${UPDATE_SH:-$DIR/update.sh}" "$ROOT/scripts/update.sh"
+chmod +x "$ROOT/scripts/update.sh"
+
+for group in alpha bravo charlie delta; do
+  mkdir -p "$ROOT/$group/source"
+  jq -n --arg list "$group" '
+    {list: $list, description: "A test group",
+     source_url: "https://groups.google.com/g/\($list)",
+     archive_type: "monthly", active: true}' > "$ROOT/$group/config.json"
+  echo T1 > "$ROOT/$group/threads.txt"
+  cp "$TOOLS/T1.json" "$ROOT/$group/source/T1.json"
+done
+
+# run_update ARGS... -> STATUS and OUT (what the script printed, both streams).
+# A caller's RMAIL_PARSER wins over the stand-in.
+run_update() {
+  OUT="$(RMAIL_PARSER="${RMAIL_PARSER:-$TOOLS/rmail-parser}" PYTHON="$TOOLS/python" \
+         "$ROOT/scripts/update.sh" "$@" 2>&1)"
+  STATUS=$?
+}
+
+# reset_tree -> the temporary repository as it was committed. It deletes
+# whatever is not committed, so it first makes sure of where it is.
+reset_tree() {
+  local top
+  top="$(cd "$ROOT" && git rev-parse --show-toplevel 2>/dev/null)"
+  if [ "$top" != "$ROOT" ]; then
+    echo "FAIL  $ROOT is not a git repository of its own; stopped before anything was deleted"
+    exit 1
+  fi
+  (cd "$ROOT" && git checkout -q HEAD -- . && git clean -fdq)
+}
+
+# changed GROUP -> yes when the group differs from what is committed.
+changed() {
+  if [ -n "$(cd "$ROOT" && git status --porcelain -- "$1")" ]; then echo yes; else echo no; fi
+}
+
+# rows -> lists.tsv as name=messages, in the file's order.
+rows() {
+  awk -F'\t' 'NR > 1 { printf "%s%s=%s", sep, $1, $3; sep = " " }' "$ROOT/lists.tsv"
+}
+
+# What is committed is the four groups as the script builds them.
+(cd "$ROOT" && git init -q . && git config user.name "update_test" && git config user.email "update_test@example.invalid")
+run_update --no-fetch
+if [ "$STATUS" -ne 0 ]; then
+  echo "FAIL  the four groups could not be built to start from; nothing else was run"
+  echo "$OUT"
+  exit 1
+fi
+(cd "$ROOT" && git add -A && git commit -q -m "four groups, as built")
+eq "the groups to start from are committed" "$(rows) $(cd "$ROOT" && git status --porcelain)" "alpha=1 bravo=1 charlie=1 delta=1 "
+
+# --- without --keep-going: the first failure stops the script -----------------
+
+run_update
+eq "no failure: status" "$STATUS" 0
+eq "no failure: every group took its new conversation" "$(rows)" "alpha=2 bravo=2 charlie=2 delta=2"
+
+reset_tree; FAIL_BUILD=bravo run_update
+eq "a group that cannot be built stops the script" "$STATUS" 1
+eq "the group after it was not reached" "$(changed charlie)" no
+
+reset_tree; FAIL_FETCH=bravo run_update
+eq "a group that cannot be asked stops the script" "$STATUS" 1
+eq "the group after it was not reached" "$(changed charlie)" no
+
+reset_tree; run_update --no-fetch
+eq "--no-fetch: status" "$STATUS" 0
+eq "--no-fetch: nothing is asked" "$(rows)" "alpha=1 bravo=1 charlie=1 delta=1"
+eq "--no-fetch: the tree is as committed" "$(cd "$ROOT" && git status --porcelain)" ""
+
+if [ "$fail" -ne 0 ]; then
+  echo "Some checks failed"
+  exit 1
+fi
+echo "All checks passed"
