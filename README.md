@@ -159,7 +159,7 @@ Google Groups has no export for readers, so `scripts/gg.py` reads the pages a si
 
 A signed-out visitor never sees a message as it was sent, so three things that the Mailman archives have are missing here:
 
-- **Addresses.** Google cuts most addresses in message text to their first characters (`abc...@example.org`) but leaves whole the ones in subjects, in senders' names and in links. Those are cut the same way before a page is stored, and the daily run publishes nothing if a whole address turns up in any file. Google's links to a message carry its Message-ID, which is shaped like an address but names no one; those are kept. Each sender is identified by a hash of their Google account number, so one person's messages stay together within this repository, but they are not matched to the same person on the Mailman lists.
+- **Addresses.** Google cuts most addresses in message text to their first characters (`abc...@example.org`) but leaves whole the ones in subjects, in senders' names and in links. Those are cut the same way before a page is stored, and a group in which a whole address turns up is left as it was last committed. Google's links to a message carry its Message-ID, which is shaped like an address but names no one; those are kept. Each sender is identified by a hash of their Google account number, so one person's messages stay together within this repository, but they are not matched to the same person on the Mailman lists.
 - **Message-ID headers.** Each message gets one built from its Google IDs, `<conversation.message@group.groups.google.com>`.
 - **Reply headers.** Google shows a conversation as a flat list in time order. A reply is attached to the message its email says it answers (see below), or else to the earlier message whose sender it quotes ("On ..., Name wrote:"), or else to the message that started the conversation.
 
@@ -184,7 +184,7 @@ Each group has its own directory:
 
 ## Updating
 
-The **Update Archive** workflow runs daily. For a group marked `"active": true` it reads the group's first page and fetches the conversations that are new or have changed; closed groups are only rebuilt from what is stored. Locally:
+The **Update Archive** workflow runs daily. For a group marked `"active": true` it reads the group's first page and fetches the conversations that are new or have changed; closed groups are only rebuilt from what is stored. A group that cannot be asked, cannot be built or does not pass the address check is left behind for the day: the run publishes the others, then fails and names it. Locally:
 
 ``` bash
 RMAIL_PARSER=/path/to/rmail-parser scripts/update.sh

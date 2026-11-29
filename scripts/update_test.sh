@@ -229,6 +229,10 @@ reset_tree; LEFT_BEHIND="$LEFT" run_update --keep-going
 eq "nothing fails: status" "$STATUS" 0
 eq "nothing fails: the file is empty" "$(wc -c < "$LEFT" | tr -d ' ')" 0
 eq "nothing fails: every group took its new conversation" "$(rows)" "alpha=2 bravo=2 charlie=2 delta=2"
+case "$OUT" in
+  *"no whole address"*) bad "nothing fails: a group that passes its check adds no line to the log" ;;
+  *) pass "nothing fails: a group that passes its check adds no line to the log" ;;
+esac
 
 reset_tree; FAIL_FETCH="alpha bravo charlie delta" LEFT_BEHIND="$LEFT" run_update --keep-going
 eq "every group cannot be asked: status" "$STATUS" 3
@@ -280,6 +284,10 @@ case "$OUT" in
   *al.smith*) bad "the address is not printed" ;;
   *) pass "the address is not printed" ;;
 esac
+case "$OUT" in
+  *"delta/processed/2020-09.json: 1 whole addresses (from_name 1)"*) pass "where the address is, is printed" ;;
+  *) bad "where the address is, is printed" ;;
+esac
 
 reset_tree; FAIL_FETCH=charlie FAIL_BUILD=charlie LEFT_BEHIND="$LEFT" run_update --keep-going
 eq "failing twice: one line, the later reason" "$(cat "$LEFT")" "charlie"$'\t'"$NOT_BUILT"
@@ -292,6 +300,72 @@ case "$OUT" in
   *) bad "git fails while putting back: says so" ;;
 esac
 eq "git fails while putting back: the group after it was not reached" "$(changed delta)" no
+
+# --- the daily workflow's own steps --------------------------------------------
+#
+# The two steps that deal with what the script left behind are cut out of the
+# workflow and run as the runner runs them (bash -e), the first against a
+# stand-in for the script.
+
+WORKFLOW="$DIR/../.github/workflows/update.yml"
+
+# step NAME -> the script of the workflow's step of that name: the lines of
+# its "run: |" block, without the block's indent.
+step() {
+  awk -v name="$1" '
+    $0 == "      - name: " name { in_step = 1; next }
+    in_step && !in_run && /^      - / { exit }
+    in_step && !in_run && /^        run: \|[[:space:]]*$/ { in_run = 1; next }
+    in_run {
+      if ($0 ~ /^[[:space:]]*$/) { print ""; next }
+      if (match($0, /^ */) && RLENGTH < 10) exit
+      print substr($0, 11)
+    }
+  ' "$WORKFLOW"
+}
+
+STEPS="$TMP/steps"
+mkdir -p "$STEPS/scripts" "$STEPS/temp"
+STUB_ARGS="$STEPS/args"
+cat > "$STEPS/scripts/update.sh" <<STUB
+#!/usr/bin/env bash
+echo "\$* \${LEFT_BEHIND:-}" > "$STUB_ARGS"
+exit "\${STUB_STATUS:-0}"
+STUB
+chmod +x "$STEPS/scripts/update.sh"
+step "Fetch and parse all groups" > "$STEPS/fetch.sh"
+step "Report the groups left behind" > "$STEPS/report.sh"
+# On a runner these two are set; here they must not be the runner's own.
+export RUNNER_TEMP="$STEPS/temp" GITHUB_STEP_SUMMARY="$STEPS/summary.md"
+
+# run_step fetch|report -> the step's script, run as the runner runs it.
+run_step() { (cd "$STEPS" && bash -e "$STEPS/$1.sh"); }
+
+eq "the fetch step was found in the workflow" "$(if [ -s "$STEPS/fetch.sh" ]; then echo yes; else echo no; fi)" yes
+eq "the report step was found in the workflow" "$(if [ -s "$STEPS/report.sh" ]; then echo yes; else echo no; fi)" yes
+
+for s in 0 3; do
+  eq "the fetch step carries on after status $s" "$(STUB_STATUS=$s run_step fetch >/dev/null 2>&1; echo $?)" 0
+done
+for s in 1 2; do
+  eq "the fetch step stops after status $s" "$(STUB_STATUS=$s run_step fetch >/dev/null 2>&1; echo $?)" "$s"
+done
+eq "the fetch step passes the flag, and the file the report step reads" \
+  "$(cat "$STUB_ARGS" 2>/dev/null)" "--keep-going $RUNNER_TEMP/left-behind.tsv"
+
+printf '%s\t%s\n%s\t%s\n' bravo "$NOT_BUILT" charlie "$NOT_CHECKED" > "$RUNNER_TEMP/left-behind.tsv"
+rm -f "$GITHUB_STEP_SUMMARY"
+eq "the report step fails the run" "$(run_step report > "$STEPS/report.out" 2>&1; echo $?)" 1
+eq "it puts an error on the run for each group" "$(cat "$STEPS/report.out")" \
+  "$(printf '::error title=%s::%s %s\n::error title=%s::%s %s' bravo bravo "$NOT_BUILT" charlie charlie "$NOT_CHECKED")"
+# shellcheck disable=SC2016 # the backticks are the summary's own, around a name
+eq "it writes each into the run's summary" "$(cat "$GITHUB_STEP_SUMMARY" 2>/dev/null)" \
+  "$(printf -- '- `%s` %s\n- `%s` %s' bravo "$NOT_BUILT" charlie "$NOT_CHECKED")"
+
+: > "$RUNNER_TEMP/left-behind.tsv"
+eq "nothing left behind: the report step passes" "$(run_step report 2>&1; echo $?)" 0
+rm "$RUNNER_TEMP/left-behind.tsv"
+eq "no file: the report step passes" "$(run_step report 2>&1; echo $?)" 0
 
 if [ "$fail" -ne 0 ]; then
   echo "Some checks failed"

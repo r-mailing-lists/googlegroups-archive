@@ -107,6 +107,16 @@ build_group() {
   parse_group "$1"
 }
 
+# check_group GROUP -> the group's own address check. What the check says is
+# shown only when it fails: it says in which file and field, never what.
+check_group() {
+  local log
+  if ! log=$("$PYTHON" -I scripts/gg.py check "$1" 2>&1); then
+    echo "$log" >&2
+    return 1
+  fi
+}
+
 # put_back GROUP -> the group's directory as it was last committed: what the
 # run changed is undone and what it added is deleted, the pages it fetched
 # among them, which the next run fetches again. A group that cannot be put
@@ -185,8 +195,7 @@ for group in "${NAMES[@]}"; do
       put_back "$group"
       why=$NOT_BUILT
     else
-      # What says where an address is goes to the log; the phrase does not.
-      alone "$PYTHON" -I scripts/gg.py check "$group"
+      alone check_group "$group"
       if [ "$STATUS" -ne 0 ]; then
         put_back "$group"
         why=$NOT_CHECKED
