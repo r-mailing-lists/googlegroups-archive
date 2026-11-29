@@ -20,7 +20,7 @@ done
 
 # What the caller has set must not reach the script, nor their git settings
 # the temporary repository (a hook, a signing key).
-unset RMAIL_PARSER PYTHON ALIASES LEFT_BEHIND FAIL_FETCH FAIL_BUILD FAIL_ADDRESS IMAP_USERNAME IMAP_PASSWORD
+unset RMAIL_PARSER PYTHON ALIASES LEFT_BEHIND RUN_ROOT FAIL_FETCH FAIL_BUILD FAIL_ADDRESS IMAP_USERNAME IMAP_PASSWORD
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 # The path as git gives it: on a Mac the temporary directory is behind a link.
@@ -137,10 +137,10 @@ for group in alpha bravo charlie delta; do
 done
 
 # run_update ARGS... -> STATUS and OUT (what the script printed, both streams).
-# A caller's RMAIL_PARSER wins over the stand-in.
+# A caller's RMAIL_PARSER wins over the stand-in, and RUN_ROOT names another copy of the repository to run in.
 run_update() {
   OUT="$(RMAIL_PARSER="${RMAIL_PARSER:-$TOOLS/rmail-parser}" PYTHON="$TOOLS/python" \
-         "$ROOT/scripts/update.sh" "$@" 2>&1)"
+         "${RUN_ROOT:-$ROOT}/scripts/update.sh" "$@" 2>&1)"
   STATUS=$?
 }
 
@@ -195,6 +195,59 @@ reset_tree; run_update --no-fetch
 eq "--no-fetch: status" "$STATUS" 0
 eq "--no-fetch: nothing is asked" "$(rows)" "alpha=1 bravo=1 charlie=1 delta=1"
 eq "--no-fetch: the tree is as committed" "$(cd "$ROOT" && git status --porcelain)" ""
+
+# --- with --keep-going: a group that cannot be asked ---------------------------
+
+LEFT="$TMP/left.tsv"
+NOT_ASKED="could not be asked for anything new; built from the pages stored"
+
+reset_tree; FAIL_FETCH=bravo LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "one group cannot be asked: status" "$STATUS" 3
+eq "the others took their new conversation" "$(rows)" "alpha=2 bravo=1 charlie=2 delta=2"
+eq "it was built from its stored pages" "$(changed bravo)" no
+eq "it is named with the reason" "$(cat "$LEFT")" "bravo"$'\t'"$NOT_ASKED"
+
+reset_tree; FAIL_FETCH=bravo run_update --keep-going
+case "$OUT" in
+  *"  bravo: $NOT_ASKED"*) pass "named on stderr without LEFT_BEHIND" ;;
+  *) bad "named on stderr without LEFT_BEHIND" ;;
+esac
+
+reset_tree; LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "nothing fails: status" "$STATUS" 0
+eq "nothing fails: the file is empty" "$(wc -c < "$LEFT" | tr -d ' ')" 0
+eq "nothing fails: every group took its new conversation" "$(rows)" "alpha=2 bravo=2 charlie=2 delta=2"
+
+reset_tree; FAIL_FETCH="alpha bravo charlie delta" LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "every group cannot be asked: status" "$STATUS" 3
+eq "every group cannot be asked: nothing changed" "$(cd "$ROOT" && git status --porcelain)" ""
+eq "every group cannot be asked: each is named" "$(wc -l < "$LEFT" | tr -d ' ')" 4
+
+# The flag puts a group back with git, which deletes what is not committed
+# there. It is refused where that would lose something, or cannot be done.
+reset_tree; echo T9 >> "$ROOT/alpha/threads.txt"; LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "uncommitted work in a group: refused" "$STATUS" 2
+eq "uncommitted work in a group: untouched" "$(tail -n 1 "$ROOT/alpha/threads.txt")" T9
+case "$OUT" in
+  *"not committed"*) pass "uncommitted work in a group: says why" ;;
+  *) bad "uncommitted work in a group: says why" ;;
+esac
+eq "uncommitted work in a group: no group is named" "$(wc -c < "$LEFT" | tr -d ' ')" 0
+
+reset_tree; RMAIL_PARSER=/nonexistent/rmail-parser LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "a parser that cannot run: one stop" "$STATUS" 1
+eq "a parser that cannot run: nothing touched" "$(cd "$ROOT" && git status --porcelain)" ""
+eq "a parser that cannot run: no group is named" "$(wc -c < "$LEFT" | tr -d ' ')" 0
+
+reset_tree
+NOGIT="$TMP/nogit"
+mkdir "$NOGIT" && cp -R "$ROOT"/alpha "$ROOT"/bravo "$ROOT"/scripts "$ROOT"/lists.tsv "$NOGIT"/
+RUN_ROOT="$NOGIT" LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "not a checkout: refused" "$STATUS" 2
+case "$OUT" in
+  *"needs a checkout"*) pass "not a checkout: says why" ;;
+  *) bad "not a checkout: says why" ;;
+esac
 
 if [ "$fail" -ne 0 ]; then
   echo "Some checks failed"

@@ -8,9 +8,16 @@
 # pages, re-parses it with rmail-parser, and rebuilds the top-level
 # lists.tsv index.
 #
-# Usage: scripts/update.sh [--no-fetch] [group ...]
-#   --no-fetch  skip fetching; only rebuild from what is already in source/
-#   group ...   limit the run to these groups (default: all of them)
+# Usage: scripts/update.sh [--no-fetch] [--keep-going] [group ...]
+#   --no-fetch    skip fetching; only rebuild from what is already in source/
+#   --keep-going  a group that fails does not stop the others (the daily
+#                 run). One that cannot be asked for anything new is built
+#                 from the pages already stored. Each group left behind is
+#                 named, and the script ends with status 3 when it went
+#                 through every group and left some behind. The flag is
+#                 refused (status 2) outside a git checkout, and while any
+#                 of the groups holds something that is not committed.
+#   group ...     limit the run to these groups (default: all of them)
 #
 # Environment:
 #   RMAIL_PARSER  path to the rmail-parser binary (default: ./rmail-parser)
@@ -18,6 +25,8 @@
 #                 the member account and its app password (optional)
 #   ALIASES       path to an aliases.json for name resolution (optional)
 #   PYTHON        the Python to run scripts/gg.py with (default: python3)
+#   LEFT_BEHIND   with --keep-going, a file that gets one line for each
+#                 group left behind: its name, a tab and why (optional)
 
 set -euo pipefail
 
@@ -28,10 +37,12 @@ ALIASES=${ALIASES:-}
 PYTHON=${PYTHON:-python3}
 
 FETCH=true
+KEEP_GOING=false
 NAMES=()
 for arg in "$@"; do
   case "$arg" in
     --no-fetch) FETCH=false ;;
+    --keep-going) KEEP_GOING=true ;;
     -*) echo "Unknown option: $arg" >&2; exit 2 ;;
     *) NAMES+=("$arg") ;;
   esac
@@ -69,6 +80,52 @@ parse_group() {
   done
 }
 
+# Why a group is left behind. The run's log is public and these go into it:
+# they are fixed phrases, and nothing of a message is ever added to one.
+NOT_ASKED="could not be asked for anything new; built from the pages stored"
+
+# alone COMMAND... -> STATUS, the command's status. Its first failure ends it
+# and nothing else. It is called as a plain command, never in an "if" or
+# before "||": there bash no longer stops a function at its first failure,
+# and runs every command in it whatever fails.
+alone() {
+  set +e
+  ( set -e; "$@" )
+  STATUS=$?
+  set -e
+}
+
+# left_behind GROUP WHY -> the group is named, here and in $LEFT_BEHIND.
+LEFT=0
+left_behind() {
+  echo "  $1: $2" >&2
+  if [ -n "${LEFT_BEHIND:-}" ]; then
+    printf '%s\t%s\n' "$1" "$2" >> "$LEFT_BEHIND"
+  fi
+  LEFT=$((LEFT + 1))
+}
+
+if [ "$KEEP_GOING" = true ]; then
+  # Emptied first, so that a run that stops here leaves no names from an
+  # earlier one to be read.
+  if [ -n "${LEFT_BEHIND:-}" ]; then
+    : > "$LEFT_BEHIND"
+  fi
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "--keep-going needs a checkout of the repository: it puts a group back with git" >&2
+    exit 2
+  fi
+  if [ -n "$(git status --porcelain -- "${NAMES[@]}")" ]; then
+    echo "--keep-going would delete what is not committed in a group it puts back; commit or stash it first" >&2
+    exit 2
+  fi
+  # Without a parser every group would fail in turn and be left behind.
+  if ! "$RMAIL_PARSER" --version >/dev/null 2>&1; then
+    echo "rmail-parser cannot be run: $RMAIL_PARSER" >&2
+    exit 1
+  fi
+fi
+
 # A member account, when one is configured, gets each active group's new
 # messages by email; their headers say which message a reply answers.
 if [ "$FETCH" = true ] && [ -n "${IMAP_USERNAME:-}" ] && [ -n "${IMAP_PASSWORD:-}" ]; then
@@ -88,12 +145,24 @@ for group in "${NAMES[@]}"; do
     continue
   fi
   # A closed group is not asked again: its pages no longer change.
+  why=""
   if [ "$FETCH" = true ] && [ "$(jq -r '.active // false' "$group/config.json")" = true ]; then
-    "$PYTHON" -I scripts/gg.py recent "$group"
+    if [ "$KEEP_GOING" = true ]; then
+      alone "$PYTHON" -I scripts/gg.py recent "$group"
+      if [ "$STATUS" -ne 0 ]; then
+        why=$NOT_ASKED
+      fi
+    else
+      "$PYTHON" -I scripts/gg.py recent "$group"
+    fi
   fi
   "$PYTHON" -I scripts/gg.py scrub "$group"
   "$PYTHON" -I scripts/gg.py mbox "$group"
   parse_group "$group"
+  # A group is named once, when it is done with.
+  if [ -n "$why" ]; then
+    left_behind "$group" "$why"
+  fi
 done
 
 # Rebuild the index of every group from its config.json and meta.json.
@@ -110,3 +179,8 @@ done
 } > lists.tsv
 
 echo "Indexed $(($(wc -l < lists.tsv) - 1)) groups in lists.tsv"
+
+if [ "$LEFT" -gt 0 ]; then
+  echo "$LEFT groups were left behind, each named above" >&2
+  exit 3
+fi
