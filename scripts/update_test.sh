@@ -20,11 +20,22 @@ done
 
 # What the caller has set must not reach the script, nor their git settings
 # the temporary repository (a hook, a signing key).
-unset RMAIL_PARSER PYTHON ALIASES LEFT_BEHIND RUN_ROOT FAIL_FETCH FAIL_BUILD FAIL_ADDRESS FAIL_GIT IMAP_USERNAME IMAP_PASSWORD
+unset RMAIL_PARSER PYTHON ALIASES LEFT_BEHIND RUN_ROOT IMAP_USERNAME IMAP_PASSWORD
+unset FAIL_FETCH PARTIAL_FETCH SLOW_FETCH FAIL_MBOX FAIL_BUILD FAIL_ADDRESS FAIL_GIT STOP_ASKING_AFTER
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
-# The path as git gives it: on a Mac the temporary directory is behind a link.
-TMP="$(cd "$(mktemp -d)" && pwd -P)"
+# Everything below is made in a temporary directory, which is deleted at the
+# end. Without one the test stops here: an empty name would stand for the
+# directory the test was run from. The path is taken as git gives it, since on
+# a Mac the temporary directory is behind a link.
+TMP="$(mktemp -d)" || TMP=""
+if [ -n "$TMP" ] && [ -d "$TMP" ]; then
+  TMP="$(cd "$TMP" && pwd -P)" || TMP=""
+fi
+if [ -z "$TMP" ] || [ ! -d "$TMP" ] || [ "$TMP" = "$(pwd -P)" ]; then
+  echo "FAIL  no temporary directory could be made; nothing was run"
+  exit 1
+fi
 trap 'rm -rf "$TMP"' EXIT
 ROOT="$TMP/repo"
 TOOLS="$TMP/tools"
@@ -103,18 +114,28 @@ for f in index.json message-order.json contributors.json; do echo '[]' > "$outpu
 STUB
 
 # Python, for everything but "recent". Asked what is new, a group gets a
-# second conversation, and a group named in FAIL_FETCH cannot be asked.
+# second conversation. A group named in FAIL_FETCH cannot be asked; for one
+# named in PARTIAL_FETCH the asking fails after the conversation has arrived,
+# and one named in SLOW_FETCH takes four seconds to ask.
+# For a group named in FAIL_MBOX the months cannot be written, which is a
+# build that fails at a step before its last.
 cat > "$TOOLS/python" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "${1:-}" = -I ] && [ "${2:-}" = scripts/gg.py ] && [ "${3:-}" = recent ]; then
-  group=$4
-  case " ${FAIL_FETCH:-} " in
-    *" $group "*) echo "stand-in: $group cannot be asked" >&2; exit 1 ;;
+named() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+if [ "${1:-}" = -I ] && [ "${2:-}" = scripts/gg.py ]; then
+  group=${4:-}
+  case "${3:-}" in
+    recent)
+      if named "${SLOW_FETCH:-}" "$group"; then sleep 4; fi
+      if named "${FAIL_FETCH:-}" "$group"; then echo "stand-in: $group cannot be asked" >&2; exit 1; fi
+      cp "$(dirname "$0")/T2.json" "$group/source/T2.json"
+      echo T2 >> "$group/threads.txt"
+      if named "${PARTIAL_FETCH:-}" "$group"; then echo "stand-in: asking $group failed partway" >&2; exit 1; fi
+      exit 0 ;;
+    mbox)
+      if named "${FAIL_MBOX:-}" "$group"; then echo "stand-in: the months of $group cannot be written" >&2; exit 1; fi ;;
   esac
-  cp "$(dirname "$0")/T2.json" "$group/source/T2.json"
-  echo T2 >> "$group/threads.txt"
-  exit 0
 fi
 exec python3 "$@"
 STUB
@@ -219,6 +240,13 @@ eq "the others took their new conversation" "$(rows)" "alpha=2 bravo=1 charlie=2
 eq "it was built from its stored pages" "$(changed bravo)" no
 eq "it is named with the reason" "$(cat "$LEFT")" "bravo"$'\t'"$NOT_ASKED"
 
+# What had arrived when the asking failed is built and stays: such a group
+# is not put back.
+reset_tree; PARTIAL_FETCH=bravo LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "asking fails partway: status" "$STATUS" 3
+eq "asking fails partway: what arrived is built and stays" "$(rows) $(changed bravo)" "alpha=2 bravo=2 charlie=2 delta=2 yes"
+eq "asking fails partway: it is named as not asked" "$(cat "$LEFT")" "bravo"$'\t'"$NOT_ASKED"
+
 reset_tree; FAIL_FETCH=bravo run_update --keep-going
 case "$OUT" in
   *"  bravo: $NOT_ASKED"*) pass "named on stderr without LEFT_BEHIND" ;;
@@ -265,6 +293,36 @@ case "$OUT" in
   *) bad "not a checkout: says why" ;;
 esac
 
+# --- with --keep-going: asking stops when the run's time is up -----------------
+#
+# A Google that refuses requests makes each group it is asked about take
+# minutes. The run must still end in time to publish what it has.
+
+NO_TIME="was not asked, the run had no time left; built from the pages stored"
+
+reset_tree; STOP_ASKING_AFTER=0 LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "no time to ask: status" "$STATUS" 3
+eq "no time to ask: nothing changed" "$(cd "$ROOT" && git status --porcelain)" ""
+eq "no time to ask: every group is named with the reason" \
+  "$(cut -f2 "$LEFT" | sort | uniq -c | tr -s ' ')" " 4 $NO_TIME"
+
+# Asking alpha takes four seconds, and there are two.
+reset_tree; SLOW_FETCH=alpha STOP_ASKING_AFTER=2 LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "time runs out partway: status" "$STATUS" 3
+eq "time runs out partway: the group asked in time is updated" "$(rows)" "alpha=2 bravo=1 charlie=1 delta=1"
+eq "time runs out partway: the groups after it are named" "$(cut -f1 "$LEFT" | tr '\n' ' ')" "bravo charlie delta "
+
+reset_tree; STOP_ASKING_AFTER=3600 LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "time to spare: status" "$STATUS" 0
+eq "time to spare: every group is asked" "$(rows)" "alpha=2 bravo=2 charlie=2 delta=2"
+
+reset_tree; STOP_ASKING_AFTER=soon LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "a time that is not a number of seconds: refused" "$STATUS" 2
+case "$OUT" in
+  *"whole number of seconds"*) pass "a time that is not a number of seconds: says why" ;;
+  *) bad "a time that is not a number of seconds: says why" ;;
+esac
+
 # --- with --keep-going: a group that cannot be built or checked ---------------
 
 NOT_BUILT="could not be built; left as last committed"
@@ -292,6 +350,14 @@ case "$OUT" in
   *"delta/processed/2020-09.json: 1 whole addresses (from_name 1)"*) pass "where the address is, is printed" ;;
   *) bad "where the address is, is printed" ;;
 esac
+
+# The parser says itself when it fails. A step before it does not, and is
+# caught only where a failure still ends the group's commands at once.
+reset_tree; FAIL_MBOX=charlie LEFT_BEHIND="$LEFT" run_update --keep-going
+eq "a build that fails before its last step: status" "$STATUS" 3
+eq "a build that fails before its last step: the group is as committed" "$(changed charlie)" no
+eq "a build that fails before its last step: it is named" "$(cat "$LEFT")" "charlie"$'\t'"$NOT_BUILT"
+eq "a build that fails before its last step: the others moved on" "$(rows)" "alpha=2 bravo=2 charlie=1 delta=2"
 
 reset_tree; FAIL_FETCH=charlie FAIL_BUILD=charlie LEFT_BEHIND="$LEFT" run_update --keep-going
 eq "failing twice: one line, the later reason" "$(cat "$LEFT")" "charlie"$'\t'"$NOT_BUILT"
@@ -333,7 +399,7 @@ mkdir -p "$STEPS/scripts" "$STEPS/temp"
 STUB_ARGS="$STEPS/args"
 cat > "$STEPS/scripts/update.sh" <<STUB
 #!/usr/bin/env bash
-echo "\$* \${LEFT_BEHIND:-}" > "$STUB_ARGS"
+echo "\$* \${LEFT_BEHIND:-} \${STOP_ASKING_AFTER:-}" > "$STUB_ARGS"
 exit "\${STUB_STATUS:-0}"
 STUB
 chmod +x "$STEPS/scripts/update.sh"
@@ -354,8 +420,8 @@ done
 for s in 1 2; do
   eq "the fetch step stops after status $s" "$(STUB_STATUS=$s run_step fetch >/dev/null 2>&1; echo $?)" "$s"
 done
-eq "the fetch step passes the flag, and the file the report step reads" \
-  "$(cat "$STUB_ARGS" 2>/dev/null)" "--keep-going $RUNNER_TEMP/left-behind.tsv"
+eq "the fetch step passes the flag, the file the report step reads, and half the job's hour for asking" \
+  "$(cat "$STUB_ARGS" 2>/dev/null)" "--keep-going $RUNNER_TEMP/left-behind.tsv 1800"
 
 printf '%s\t%s\n%s\t%s\n' bravo "$NOT_BUILT" charlie "$NOT_CHECKED" > "$RUNNER_TEMP/left-behind.tsv"
 rm -f "$GITHUB_STEP_SUMMARY"
@@ -370,6 +436,27 @@ eq "it writes each into the run's summary" "$(cat "$GITHUB_STEP_SUMMARY" 2>/dev/
 eq "nothing left behind: the report step passes" "$(run_step report 2>&1; echo $?)" 0
 rm "$RUNNER_TEMP/left-behind.tsv"
 eq "no file: the report step passes" "$(run_step report 2>&1; echo $?)" 0
+
+# --- this test itself -----------------------------------------------------------
+#
+# It deletes its temporary directory when it ends. Without one it must stop
+# at once: left to go on, it took the directory it was run from for its own.
+# A copy of it is run in a directory inside the temporary one, with a mktemp
+# that fails.
+
+if [ -z "${UPDATE_TEST_NESTED:-}" ]; then
+  SELF="$TMP/self"
+  mkdir -p "$SELF/scripts" "$SELF/bin"
+  cp "$DIR/gg.py" "$DIR/update.sh" "$DIR/update_test.sh" "$SELF/scripts/"
+  printf '#!/bin/sh\nexit 1\n' > "$SELF/bin/mktemp"
+  chmod +x "$SELF/bin/mktemp"
+  touch "$SELF/keep"
+  eq "without a temporary directory the test stops before it runs anything" \
+    "$(cd "$SELF" && UPDATE_TEST_NESTED=1 PATH="$SELF/bin:$PATH" bash scripts/update_test.sh 2>&1; echo "status $?")" \
+    "$(printf '%s\n%s' "FAIL  no temporary directory could be made; nothing was run" "status 1")"
+  eq "without a temporary directory the test deletes nothing" \
+    "$(if [ -e "$SELF/keep" ]; then echo kept; else echo gone; fi)" kept
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "Some checks failed"

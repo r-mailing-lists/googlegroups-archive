@@ -30,6 +30,13 @@
 #   PYTHON        the Python to run scripts/gg.py with (default: python3)
 #   LEFT_BEHIND   with --keep-going, a file that gets one line for each
 #                 group left behind: its name, a tab and why (optional)
+#   STOP_ASKING_AFTER
+#                 with --keep-going, a number of seconds: once the script
+#                 has run that long, the groups still to come are not asked
+#                 and are built from the pages stored (optional). A Google
+#                 that refuses requests makes each group it is asked about
+#                 take minutes; the daily run sets this so that it still
+#                 ends, and publishes, within the job's time limit.
 
 set -euo pipefail
 
@@ -86,6 +93,7 @@ parse_group() {
 # Why a group is left behind. The run's log is public and these go into it:
 # they are fixed phrases, and nothing of a message is ever added to one.
 NOT_ASKED="could not be asked for anything new; built from the pages stored"
+NO_TIME="was not asked, the run had no time left; built from the pages stored"
 NOT_BUILT="could not be built; left as last committed"
 NOT_CHECKED="did not pass the address check; left as last committed"
 
@@ -144,6 +152,11 @@ if [ "$KEEP_GOING" = true ]; then
   if [ -n "${LEFT_BEHIND:-}" ]; then
     : > "$LEFT_BEHIND"
   fi
+  case "${STOP_ASKING_AFTER:-0}" in
+    *[!0-9]*)
+      echo "STOP_ASKING_AFTER must be a whole number of seconds" >&2
+      exit 2 ;;
+  esac
   if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     echo "--keep-going needs a checkout of the repository: it puts a group back with git" >&2
     exit 2
@@ -181,9 +194,13 @@ for group in "${NAMES[@]}"; do
   why=""
   if [ "$FETCH" = true ] && [ "$(jq -r '.active // false' "$group/config.json")" = true ]; then
     if [ "$KEEP_GOING" = true ]; then
-      alone "$PYTHON" -I scripts/gg.py recent "$group"
-      if [ "$STATUS" -ne 0 ]; then
-        why=$NOT_ASKED
+      if [ -n "${STOP_ASKING_AFTER:-}" ] && [ "$SECONDS" -ge "$STOP_ASKING_AFTER" ]; then
+        why=$NO_TIME
+      else
+        alone "$PYTHON" -I scripts/gg.py recent "$group"
+        if [ "$STATUS" -ne 0 ]; then
+          why=$NOT_ASKED
+        fi
       fi
     else
       "$PYTHON" -I scripts/gg.py recent "$group"
