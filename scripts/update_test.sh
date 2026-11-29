@@ -420,8 +420,15 @@ done
 for s in 1 2; do
   eq "the fetch step stops after status $s" "$(STUB_STATUS=$s run_step fetch >/dev/null 2>&1; echo $?)" "$s"
 done
-eq "the fetch step passes the flag, the file the report step reads, and half the job's hour for asking" \
-  "$(cat "$STUB_ARGS" 2>/dev/null)" "--keep-going $RUNNER_TEMP/left-behind.tsv 1800"
+eq "the fetch step passes the flag, the file the report step reads, and the time there is for asking" \
+  "$(cat "$STUB_ARGS" 2>/dev/null)" "--keep-going $RUNNER_TEMP/left-behind.tsv 3000"
+
+# When asking stops, the rest is still to do: building the groups not yet
+# reached, the check over the whole tree, the push and its tries.
+job_minutes="$(awk '/^    timeout-minutes:/ { print $2; exit }' "$WORKFLOW")"
+asking="$(awk -F= '/export STOP_ASKING_AFTER=/ { print $2; exit }' "$STEPS/fetch.sh")"
+eq "asking stops at least half an hour before the job's limit" \
+  "$(if [ $((${asking:-0} + 1800)) -le $((${job_minutes:-0} * 60)) ]; then echo yes; else echo no; fi)" yes
 
 printf '%s\t%s\n%s\t%s\n' bravo "$NOT_BUILT" charlie "$NOT_CHECKED" > "$RUNNER_TEMP/left-behind.tsv"
 rm -f "$GITHUB_STEP_SUMMARY"
