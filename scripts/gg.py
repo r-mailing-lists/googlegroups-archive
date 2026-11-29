@@ -85,9 +85,20 @@ def get(url, tries=4):
 
 
 def data_blocks(page):
-    """The JSON the page hands its scripts, one value per AF_initDataCallback."""
-    pat = re.compile(r"AF_initDataCallback\(\{key: '[^']+'.*?data:(.*?), sideChannel: \{\}\}\);</script>", re.S)
-    for m in pat.finditer(page):
+    """The JSON the page hands its scripts, one value per AF_initDataCallback.
+
+    Each call is a script of its own and is read by itself. A request that
+    failed at Google's end is written as a call without the sideChannel that
+    ends the others; every page a signed-out visitor gets has three, and the
+    calls come in a different order each time the page is asked for. Read as
+    one text, a failed call ran on to the end of the call after it and both
+    were lost. When that was the list of conversations, the group's page
+    read as having none.
+    """
+    for script in re.finditer(r"AF_initDataCallback\(\{key: '[^']+'(.*?)</script>", page, re.S):
+        m = re.match(r".*?data:(.*), sideChannel: \{\}\}\);\Z", script.group(1), re.S)
+        if not m:
+            continue
         try:
             yield json.loads(m.group(1))
         except json.JSONDecodeError:
@@ -332,7 +343,11 @@ def cmd_recent(group):
         sys.exit(f"{group}: the group's page is gone")
     total, listed = parse_listing(page)
     if total is None:
-        sys.exit(f"{group}: no conversations on the group's page")
+        # What the page was is all there is to go on afterwards.
+        title = re.search(r"<title>(.*?)</title>", page, re.S)
+        sys.exit(f"{group}: no conversations on the group's page ({len(page)} bytes, "
+                 f"{sum(1 for _ in data_blocks(page))} of {page.count('AF_initDataCallback(')} data calls read"
+                 + (f", title {mask_addresses(title.group(1).strip())[:60]!r})" if title else ")"))
     removed = removed_threads(group)
     listed = [row for row in listed if row[0] not in removed]
     ids = read_threads(group)
@@ -591,8 +606,15 @@ def mask_addresses(text):
     return ADDRESS.sub(cut, text)
 
 
-def whole_addresses(text):
-    return sum(1 for m in ADDRESS.finditer(text) if not names_no_one(text, m))
+def whole_addresses(text, whole=None):
+    """How many whole addresses a text holds. A text that is the start of a
+    longer one, whole, is read as part of it: cut after "grp@googlegroups.co",
+    a group's own address no longer says that it names no one."""
+    if whole is None or not whole.startswith(text):
+        return sum(1 for m in ADDRESS.finditer(text) if not names_no_one(text, m))
+    # What starts an address in text starts one in whole, where it ends as
+    # it was written.
+    return sum(1 for m in ADDRESS.finditer(text) if not names_no_one(whole, ADDRESS.match(whole, m.start())))
 
 
 def scrub(record):
@@ -623,14 +645,18 @@ def cmd_scrub(group):
 
 
 def json_fields(value, key=""):
-    """(field, text) for every string in a decoded JSON value, keys
-    included."""
+    """(field, text, whole) for every string in a decoded JSON value, keys
+    included. whole is the text a message's snippet was cut from (the parser
+    keeps the first 200 characters), and None for every other string."""
     if isinstance(value, str):
-        yield key, value
+        yield key, value, None
     elif isinstance(value, dict):
         for k, v in value.items():
-            yield "(key)", k
-            yield from json_fields(v, k)
+            yield "(key)", k, None
+            if k == "body_snippet" and isinstance(v, str) and isinstance(value.get("body_plain"), str):
+                yield k, v, value["body_plain"]
+            else:
+                yield from json_fields(v, k)
     elif isinstance(value, list):
         for v in value:
             yield from json_fields(v, key)
@@ -646,13 +672,15 @@ def fields_holding_addresses(text):
         value = json.loads(text)
     except ValueError:
         return ""
-    counts = {}
-    for field, s in json_fields(value):
-        n = whole_addresses(s)
+    counts, alone = {}, 0
+    for field, s, whole in json_fields(value):
+        n = whole_addresses(s, whole)
         if n:
             counts[field or "(value)"] = counts.get(field or "(value)", 0) + n
+        # The file's text has each string by itself, a cut snippet too.
+        alone += whole_addresses(s)
     parts = [f"{field} {n}" for field, n in sorted(counts.items())]
-    escaped = whole_addresses(text) - sum(counts.values())
+    escaped = whole_addresses(text) - alone
     if escaped > 0:
         parts.append(f"{escaped} only in the file's escaped text")
     return f" ({', '.join(parts)})" if parts else ""
@@ -669,7 +697,7 @@ def addresses_in(path, text):
             value = json.loads(text)
         except ValueError:
             return whole_addresses(text)
-        return sum(whole_addresses(s) for _, s in json_fields(value))
+        return sum(whole_addresses(s, whole) for _, s, whole in json_fields(value))
     return whole_addresses(text)
 
 

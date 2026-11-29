@@ -21,10 +21,18 @@ def message(msg, name, account, seconds, subject, parts):
     return [[head, [2, [[t, [None, h]] for t, h in parts]]], [GROUP_ID, msg, 0, 0, 0]]
 
 
+# A request that failed at Google's end. Every page a signed-out visitor gets
+# has three such calls, written without the hash and the sideChannel of the rest.
+FAILED = object()
+
+
 def page(*blocks):
     """A page shaped like Google Groups': each block in its own script."""
     out = ["<html><body>"]
     for i, b in enumerate(blocks):
+        if b is FAILED:
+            out.append(f"<script>AF_initDataCallback({{key: 'ds:{i}',  data:[7],errorHasStatus: true,}});</script>")
+            continue
         out.append(f"<script>AF_initDataCallback({{key: 'ds:{i}', hash: '1', data:{json.dumps(b)}, "
                    f"sideChannel: {{}}}});</script>")
     out.append("</body></html>")
@@ -70,12 +78,32 @@ class ParseThread(unittest.TestCase):
     def test_a_page_without_data_gives_none(self):
         self.assertIsNone(gg.parse_thread("<html>nothing</html>", "T1"))
 
+    def test_a_failed_call_does_not_take_the_conversation_after_it_with_it(self):
+        summary = [GROUP_ID, "T1", "Hello", "snippet", [1600000100, 0], [1600000100], 1, 1, 0]
+        msgs = [message("M1", "Al", "acct-a", 1600000000, "Hello", [[1, "<div>Hi</div>"]])]
+        p = page([[GROUP_ID, "group"], 413], FAILED, [[GROUP_ID, "group"], summary, msgs])
+        self.assertEqual([m["id"] for m in gg.parse_thread(p, "T1")["messages"]], ["M1"])
+
 
 class ParseListing(unittest.TestCase):
     def test_the_first_page_gives_the_total_and_each_conversation(self):
         t = [GROUP_ID, "T9", "Subj", "snip", [1600000000, 5], [1600000000], 7, 0, 0]
         p = page([[GROUP_ID, "group"], 413, [[t, [GROUP_ID, "T9", 0, 0, 0]]]])
         self.assertEqual(gg.parse_listing(p), (413, [("T9", 7, "2020-09-13T12:26:40Z")]))
+
+    def test_a_failed_call_does_not_take_the_list_after_it_with_it(self):
+        # Google writes a page's calls in a different order each time it is
+        # asked. With the list right after a failed call, the page read as a
+        # group without conversations: the message that stopped the daily run
+        # on eight days of November 2026.
+        t = [GROUP_ID, "T9", "Subj", "snip", [1600000000, 5], [1600000000], 7, 0, 0]
+        listing = [[GROUP_ID, "group"], 413, [[t, [GROUP_ID, "T9", 0, 0, 0]]]]
+        for blocks in ([FAILED, listing], [FAILED, FAILED, listing], [listing, FAILED], [[3], FAILED, listing, [7]]):
+            self.assertEqual(gg.parse_listing(page(*blocks)), (413, [("T9", 7, "2020-09-13T12:26:40Z")]))
+
+    def test_every_call_that_carries_data_is_read_wherever_the_failed_ones_fall(self):
+        self.assertEqual(list(gg.data_blocks(page([1], FAILED, [2], FAILED, FAILED, [3], FAILED))), [[1], [2], [3]])
+        self.assertEqual(list(gg.data_blocks(page(FAILED, FAILED))), [])
 
     def test_a_pinned_conversation_does_not_hide_the_rest(self):
         # A pinned conversation comes in a block of its own, sometimes first.
@@ -403,6 +431,67 @@ class Addresses(unittest.TestCase):
             finally:
                 sys.stderr = err
                 os.chdir(cwd)
+
+    def test_a_snippet_is_read_as_the_start_of_its_text(self):
+        # The parser's snippet is the first 200 characters of a message's
+        # text. trophicposition-support's ended inside the group's own
+        # address, "...@googlegroups.co", which by itself names someone.
+        lead = "ab " * 60 + " "
+        group = lead + "grp@googlegroups.com, as before"
+        person = lead + "al.smith@example.org, as before"
+        self.assertTrue(group[:200].endswith("grp@googlegroups.co"))
+        self.assertEqual(gg.whole_addresses(group[:200], group), 0)
+        self.assertEqual(gg.whole_addresses(person[:200], person), 1)
+        # By itself, or beside a text it is not the start of, it is read as it is.
+        self.assertEqual(gg.whole_addresses(group[:200]), 1)
+        self.assertEqual(gg.whole_addresses(group[:200], "another text"), 1)
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.getcwd()
+            os.chdir(d)
+            err, sys.stderr = sys.stderr, __import__("io").StringIO()
+            try:
+                os.makedirs("grp/processed")
+                with open("grp/config.json", "w") as f:
+                    json.dump({"list": "grp"}, f)
+
+                def month(*messages):
+                    with open("grp/processed/2020-09.json", "w") as f:
+                        json.dump({"month": "2020-09", "messages": list(messages)}, f)
+
+                month({"body_plain": group, "body_snippet": group[:200]})
+                gg.cmd_check("grp")
+                self.assertIn("check: no whole address", sys.stderr.getvalue())
+                for messages, where in (
+                        ([{"body_plain": person, "body_snippet": person[:200]}], "(body_plain 1, body_snippet 1)"),
+                        ([{"body_plain": "another text", "body_snippet": person[:200]}], "(body_snippet 1)"),
+                        ([{"body_snippet": group[:200]}], "(body_snippet 1)"),
+                        ([{"body_plain": group, "body_snippet": group[:200]},
+                          {"body_plain": "short", "body_snippet": "mail al.smith@example.org"}], "(body_snippet 1)")):
+                    month(*messages)
+                    with self.assertRaises(SystemExit):
+                        gg.cmd_check("grp")
+                    self.assertTrue(sys.stderr.getvalue().rstrip().endswith(where), sys.stderr.getvalue())
+                self.assertNotIn("al.smith", sys.stderr.getvalue())
+            finally:
+                sys.stderr = err
+                os.chdir(cwd)
+
+    def test_a_group_page_without_its_list_says_what_it_held_without_an_address(self):
+        # What the page was is all there is to go on afterwards, and the
+        # run's log is public.
+        blank = page([3], FAILED).replace(
+            "<body>", "<head><title>Help (al.smith@example.org) - Google Groups</title></head><body>")
+        get = gg.get
+        gg.get = lambda url, tries=4: blank
+        try:
+            with self.assertRaises(SystemExit) as stop:
+                gg.cmd_recent("grp")
+            said = str(stop.exception.code)
+            self.assertIn("grp: no conversations on the group's page", said)
+            self.assertIn(f"{len(blank)} bytes, 1 of 2 data calls read, title 'Help (al....@example.org)", said)
+            self.assertEqual(gg.whole_addresses(said), 0)
+        finally:
+            gg.get = get
 
     def test_a_groups_source_can_be_checked_by_itself(self):
         with tempfile.TemporaryDirectory() as d:
