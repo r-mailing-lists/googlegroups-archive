@@ -446,3 +446,271 @@ On Tue, Dec 8, 2026 at 1:47 PM gesta...@gmail.com <gesta...@gmail.com> wrote:
 > To unsubscribe from this group and stop receiving emails from it, send an email to nimble-users...@googlegroups.com.
 > To view this discussion visit https://groups.google.com/d/msgid/nimble-users/21fdb281-50d6-4ae0-8151-e2fe1df897a7n%40googlegroups.com <https://groups.google.com/d/msgid/nimble-users/21fdb281-50d6-4ae0-8151-e2fe1df897a7n%40googlegroups.com?utm_medium=email&utm_source=footer>.
 
+From u93e740e208f2704c at groups.google.com  Wed Dec  9 23:26:44 2026
+From: u93e740e208f2704c at groups.google.com (Andras Farkas)
+Date: Wed, 09 Dec 2026 23:26:44 +0000
+Subject: normal prior with lower and upper bounds using NUTS
+Message-ID: <Bb4vdb9dVKg.x1qihTTZEAAJ@nimble-users.groups.google.com>
+Archived-At: <https://groups.google.com/g/nimble-users/c/Bb4vdb9dVKg/m/x1qihTTZEAAJ>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Hello All,
+
+thought I would reach out for some advise on how to best proceed with putting lower and upper bounds on normal priors and then sample with NUTS. After some research I have the following code thus far, which does get the job done, but my question is if there is a better, more stable way to do it and also to ensure my scaled logit transforming of the prior does not significantly change from the expected normal distribution? Any input would be appreciated:
+
+library(nimble)
+library(nimbleHMC)
+#####################################################
+# Simulated data
+#####################################################
+
+x_t <- c(0.25, 0.5, 1, 2, 4, 6, 8)
+
+x_d <- 400
+
+x_c <- (x_d / 30) * exp(-0.96 * x_t)
+
+#####################################################
+# Bounds
+#####################################################
+
+LV <- 0.1
+UV <- 80
+
+Lk <- 0.01
+Uk <- 3
+
+#####################################################
+# Model
+#####################################################
+
+code <- nimbleCode({
+
+  # Prior for V
+  # Approximately mean = 50, SD = 30
+  uV ~ dnorm(-1.61, sd = 0.72)
+
+  # Prior for k
+  # Approximately mean = 0.8, SD = 0.6
+  uk ~ dnorm(-1.88, sd = 0.88)
+
+  V <- LV + (UV - LV) * ilogit(uV)
+
+  k <- Lk + (Uk - Lk) * ilogit(uk)
+
+  for(i in 1:N){
+
+    pred[i] <- (x_d / V) * exp(-k * x_t[i])
+    x_c[i] ~ dnorm(pred[i], sd = 0.0001) #please ignorre that res error is so small
+
+  }
+
+})
+
+#####################################################
+# Constants
+#####################################################
+
+constants <- list(
+  N = length(x_t),
+  x_t = c(x_t),
+  x_d = x_d,
+  LV = LV,
+  UV = UV,
+  Lk = Lk,
+  Uk = Uk
+)
+
+#####################################################
+# Data
+#####################################################
+
+data <- list(
+  x_c = c(x_c)
+)
+
+#####################################################
+# Initial values
+#####################################################
+
+inits <- list(
+  uV = -1.61,
+  uk = -1.88
+)
+
+#####################################################
+# Build model
+#####################################################
+
+model <- nimbleModel(
+  code,
+  constants = constants,
+  data = data,
+  inits = inits,
+  buildDerivs = TRUE
+)
+
+#####################################################
+# Configure NUTS
+#####################################################
+
+conf <- configureMCMC(
+  model,
+  nodes = c("uV", "uk"),
+  useConjugacy = FALSE
+)
+
+conf$removeSamplers(
+  c("uV", "uk")
+)
+
+conf$addSampler(
+  target = c("uV", "uk"),
+  type = "NUTS"
+)
+
+mcmc <- buildMCMC(conf)
+
+#####################################################
+# Compile
+#####################################################
+
+Cmodel <- compileNimble(model)
+
+Cmcmc <- compileNimble(
+  mcmc,
+  project = model
+)
+
+#####################################################
+# Run MCMC
+#####################################################
+
+set.seed(123)
+
+Cmcmc$run(
+  niter = 10000
+)
+
+#####################################################
+# Extract posterior samples
+#####################################################
+
+post <- as.matrix(
+  Cmcmc$mvSamples
+)
+
+#####################################################
+# Transform back
+#####################################################
+
+V_post <- LV +
+  (UV - LV) *
+  plogis(post[, "uV"])
+
+k_post <- Lk +
+  (Uk - Lk) *
+  plogis(post[, "uk"])
+
+#####################################################
+# Posterior summaries
+#####################################################
+
+V_est <- mean(V_post)
+
+k_est <- mean(k_post)
+
+cat("Estimated V =", V_est, "\n")
+cat("Estimated k =", k_est, "\n")
+
+#####################################################
+# Fitted values
+#####################################################
+
+fitted_x_c <-(x_d / V_est) * exp(-k_est * x_t)
+
+#####################################################
+# Smooth prediction curve
+#####################################################
+
+pred_x_t <- seq(
+  min(x_t),
+  max(x_t),
+  length.out = 200
+)
+
+pred_x_c <-(x_d / V_est) * exp(-k_est * pred_x_t)
+
+#####################################################
+# Plot
+#####################################################
+
+plot(
+  x_t,
+  x_c,
+  pch = 16,
+  col = "red",
+  cex = 1.2,
+  xlab = "x_t",
+  ylab = "x_centration",
+  main = "Observed vs Fitted"
+)
+
+lines(
+  pred_x_t,
+  pred_x_c,
+  lwd = 3,
+  col = "blue"
+)
+
+points(
+  x_t,
+  fitted_x_c,
+  pch = 1,
+  cex = 1.2,
+  col = "blue"
+)
+
+legend(
+  "topright",
+  legend = c(
+    "Observed",
+    "Posterior Mean Fit"
+  ),
+  col = c(
+    "red",
+    "blue"
+  ),
+  pch = c(
+    16,
+    1
+  ),
+  lwd = c(
+    NA,
+    3
+  ),
+  bty = "n"
+)
+
+#####################################################
+# Posterior intervals
+#####################################################
+
+cat(
+  "\nV 95% CI:",
+  quantile(V_post, c(0.025, 0.975)),
+  "\n"
+)
+
+cat(
+  "k 95% CI:",
+  quantile(k_post, c(0.025, 0.975)),
+  "\n"
+)
+
+thanks,
+
+Andras
+

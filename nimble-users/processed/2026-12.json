@@ -134,6 +134,23 @@
       "thread_depth": 2,
       "month": "2026-12",
       "source_url": "https://groups.google.com/g/nimble-users/c/PZ8byWPkstI/m/5W7jYFKKEAAJ"
+    },
+    {
+      "id": "msg-0592e82f2a6b",
+      "message_id": "<Bb4vdb9dVKg.x1qihTTZEAAJ@nimble-users.groups.google.com>",
+      "from_name": "Andras Farkas",
+      "from_email_hash": "12b26b521558a87f737d622d846676fe87bdf7ac588951c22991a801e607feb1",
+      "date": "2026-12-09T23:26:44Z",
+      "subject": "normal prior with lower and upper bounds using NUTS",
+      "subject_clean": "normal prior with lower and upper bounds using NUTS",
+      "in_reply_to": null,
+      "references": [],
+      "body_plain": "Hello All,\n\nthought I would reach out for some advise on how to best proceed with putting lower and upper bounds on normal priors and then sample with NUTS. After some research I have the following code thus far, which does get the job done, but my question is if there is a better, more stable way to do it and also to ensure my scaled logit transforming of the prior does not significantly change from the expected normal distribution? Any input would be appreciated:\n\nlibrary(nimble)\nlibrary(nimbleHMC)\n#####################################################\n# Simulated data\n#####################################################\n\nx_t <- c(0.25, 0.5, 1, 2, 4, 6, 8)\n\nx_d <- 400\n\nx_c <- (x_d / 30) * exp(-0.96 * x_t)\n\n#####################################################\n# Bounds\n#####################################################\n\nLV <- 0.1\nUV <- 80\n\nLk <- 0.01\nUk <- 3\n\n#####################################################\n# Model\n#####################################################\n\ncode <- nimbleCode({\n\n  # Prior for V\n  # Approximately mean = 50, SD = 30\n  uV ~ dnorm(-1.61, sd = 0.72)\n\n  # Prior for k\n  # Approximately mean = 0.8, SD = 0.6\n  uk ~ dnorm(-1.88, sd = 0.88)\n\n  V <- LV + (UV - LV) * ilogit(uV)\n\n  k <- Lk + (Uk - Lk) * ilogit(uk)\n\n  for(i in 1:N){\n\n    pred[i] <- (x_d / V) * exp(-k * x_t[i])\n    x_c[i] ~ dnorm(pred[i], sd = 0.0001) #please ignorre that res error is so small\n\n  }\n\n})\n\n#####################################################\n# Constants\n#####################################################\n\nconstants <- list(\n  N = length(x_t),\n  x_t = c(x_t),\n  x_d = x_d,\n  LV = LV,\n  UV = UV,\n  Lk = Lk,\n  Uk = Uk\n)\n\n#####################################################\n# Data\n#####################################################\n\ndata <- list(\n  x_c = c(x_c)\n)\n\n#####################################################\n# Initial values\n#####################################################\n\ninits <- list(\n  uV = -1.61,\n  uk = -1.88\n)\n\n#####################################################\n# Build model\n#####################################################\n\nmodel <- nimbleModel(\n  code,\n  constants = constants,\n  data = data,\n  inits = inits,\n  buildDerivs = TRUE\n)\n\n#####################################################\n# Configure NUTS\n#####################################################\n\nconf <- configureMCMC(\n  model,\n  nodes = c(\"uV\", \"uk\"),\n  useConjugacy = FALSE\n)\n\nconf$removeSamplers(\n  c(\"uV\", \"uk\")\n)\n\nconf$addSampler(\n  target = c(\"uV\", \"uk\"),\n  type = \"NUTS\"\n)\n\nmcmc <- buildMCMC(conf)\n\n#####################################################\n# Compile\n#####################################################\n\nCmodel <- compileNimble(model)\n\nCmcmc <- compileNimble(\n  mcmc,\n  project = model\n)\n\n#####################################################\n# Run MCMC\n#####################################################\n\nset.seed(123)\n\nCmcmc$run(\n  niter = 10000\n)\n\n#####################################################\n# Extract posterior samples\n#####################################################\n\npost <- as.matrix(\n  Cmcmc$mvSamples\n)\n\n#####################################################\n# Transform back\n#####################################################\n\nV_post <- LV +\n  (UV - LV) *\n  plogis(post[, \"uV\"])\n\nk_post <- Lk +\n  (Uk - Lk) *\n  plogis(post[, \"uk\"])\n\n#####################################################\n# Posterior summaries\n#####################################################\n\nV_est <- mean(V_post)\n\nk_est <- mean(k_post)\n\ncat(\"Estimated V =\", V_est, \"\\n\")\ncat(\"Estimated k =\", k_est, \"\\n\")\n\n#####################################################\n# Fitted values\n#####################################################\n\nfitted_x_c <-(x_d / V_est) * exp(-k_est * x_t)\n\n#####################################################\n# Smooth prediction curve\n#####################################################\n\npred_x_t <- seq(\n  min(x_t),\n  max(x_t),\n  length.out = 200\n)\n\npred_x_c <-(x_d / V_est) * exp(-k_est * pred_x_t)\n\n#####################################################\n# Plot\n#####################################################\n\nplot(\n  x_t,\n  x_c,\n  pch = 16,\n  col = \"red\",\n  cex = 1.2,\n  xlab = \"x_t\",\n  ylab = \"x_centration\",\n  main = \"Observed vs Fitted\"\n)\n\nlines(\n  pred_x_t,\n  pred_x_c,\n  lwd = 3,\n  col = \"blue\"\n)\n\npoints(\n  x_t,\n  fitted_x_c,\n  pch = 1,\n  cex = 1.2,\n  col = \"blue\"\n)\n\nlegend(\n  \"topright\",\n  legend = c(\n    \"Observed\",\n    \"Posterior Mean Fit\"\n  ),\n  col = c(\n    \"red\",\n    \"blue\"\n  ),\n  pch = c(\n    16,\n    1\n  ),\n  lwd = c(\n    NA,\n    3\n  ),\n  bty = \"n\"\n)\n\n#####################################################\n# Posterior intervals\n#####################################################\n\ncat(\n  \"\\nV 95% CI:\",\n  quantile(V_post, c(0.025, 0.975)),\n  \"\\n\"\n)\n\ncat(\n  \"k 95% CI:\",\n  quantile(k_post, c(0.025, 0.975)),\n  \"\\n\"\n)\n\nthanks,\n\nAndras",
+      "body_snippet": "Hello All,\n\nthought I would reach out for some advise on how to best proceed with putting lower and upper bounds on normal priors and then sample with NUTS. After some research I have the following co",
+      "thread_id": "thread-0592e82f2a6b",
+      "thread_depth": 0,
+      "month": "2026-12",
+      "source_url": "https://groups.google.com/g/nimble-users/c/Bb4vdb9dVKg/m/x1qihTTZEAAJ"
     }
   ],
   "threads": [
@@ -160,6 +177,17 @@
       "started": "2026-12-08T18:29:27Z",
       "last_reply": "2026-12-08T23:21:10Z",
       "root_message_id": "msg-f4908d30e9e2"
+    },
+    {
+      "id": "thread-0592e82f2a6b",
+      "subject": "normal prior with lower and upper bounds using NUTS",
+      "message_count": 1,
+      "participants": [
+        "Andras Farkas"
+      ],
+      "started": "2026-12-09T23:26:44Z",
+      "last_reply": "2026-12-09T23:26:44Z",
+      "root_message_id": "msg-0592e82f2a6b"
     }
   ]
 }
